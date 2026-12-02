@@ -3511,48 +3511,134 @@ class MiniActivity : ComponentActivity() {
     private fun showAudioSinkPicker() {
         val adapter = getSystemService(BluetoothManager::class.java)?.adapter
         if (adapter == null) {
-            Toast.makeText(this, "手机不支持蓝牙", Toast.LENGTH_SHORT).show()
+            CarDialogs.builder(this)
+                .setTitle("选择车机音频蓝牙")
+                .setMessage("手机不支持蓝牙，无法选择音频设备。")
+                .setPositiveButton("知道了", null)
+                .show()
             return
         }
         val bonded = runCatching { adapter.bondedDevices.orEmpty().toList() }
             .getOrDefault(emptyList())
         if (bonded.isEmpty()) {
-            Toast.makeText(this, "没有已配对的蓝牙设备，请先在系统蓝牙中配对", Toast.LENGTH_LONG).show()
+            CarDialogs.builder(this)
+                .setTitle("没有可选的蓝牙设备")
+                .setMessage(
+                    "系统里没有已配对的蓝牙设备。\n\n" +
+                        "请先到系统蓝牙设置里配对车机的音频蓝牙（通常叫 ZEEHO-xxxxxx 或 CFMOTO-Audio），" +
+                        "再回来选择。无感启动的 CFMOTO-1950 不是音频设备，不用选。",
+                )
+                .setPositiveButton("打开蓝牙设置") { _, _ ->
+                    SystemLinks.openBluetoothSettings(this)
+                }
+                .setNegativeButton("取消", null)
+                .show()
             return
         }
         val connected = runCatching {
             getSystemService(android.media.AudioManager::class.java)
                 .getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS)
                 .filter { it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
-                .mapNotNull { it.address }
-                .toSet()
-        }.getOrDefault(emptySet())
+        }.getOrDefault(emptyList())
         val sorted = bonded.sortedWith(
             compareByDescending<BluetoothDevice> { isAudioBluetooth(it) }
                 .thenBy { runCatching { it.name }.getOrNull().orEmpty() },
         )
-        val labels = sorted.map { device ->
+        MiniState.log(
+            "[BT] picker bonded=${bonded.size} a2dpOutputs=${connected.size} devices=" +
+                bonded.joinToString { device ->
+                    val n = runCatching { device.name }.getOrNull() ?: "?"
+                    "$n(${device.address})"
+                },
+        )
+        val current = AudioSinkPrefs.load(this)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(2), dp(18), dp(2))
+        }
+        content.addView(TextView(this).apply {
+            text = "已配对 ${sorted.size} 个设备" +
+                (current?.let { " · 当前：${it.name}" } ?: "")
+            setTextColor(color(R.color.text_body))
+            textSize = 12f
+            setPadding(0, 0, 0, dp(6))
+        })
+        var dialog: android.app.AlertDialog? = null
+        sorted.forEach { device ->
             val name = runCatching { device.name }.getOrNull()?.ifBlank { null } ?: device.address
-            val kind = if (isAudioBluetooth(device)) "音频设备" else "非音频，不建议选"
-            val state = if (device.address in connected) " · 当前已连接" else ""
-            "$name  ·  $kind$state"
-        }.toTypedArray()
-        CarDialogs.builder(this)
-            .setTitle("选择车机音频蓝牙")
-            .setMessage("选你平时放音乐的那个设备，不要选无感启动。骑投只会对选中的地址自动重连。")
-            .setItems(labels) { _, which ->
-                val device = sorted[which]
-                val name = runCatching { device.name }.getOrNull()?.ifBlank { null } ?: device.address
-                AudioSinkPrefs.save(this, device.address, name)
-                renderAudioSinkSummary()
-                Toast.makeText(this, "已记住音频蓝牙：$name", Toast.LENGTH_SHORT).show()
+            val live = connected.any { info ->
+                info.address == device.address ||
+                    (info.address.isNullOrEmpty() &&
+                        info.productName?.toString()?.equals(name, ignoreCase = true) == true)
             }
+            val selected = current?.address == device.address
+            val kind = when {
+                isAudioBluetooth(device) -> "音频设备"
+                else -> "非音频 · 不建议选"
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                setBackground(rounded(color(R.color.dialog_input_surface), 12))
+                isClickable = true
+                setOnClickListener {
+                    AudioSinkPrefs.save(this@MiniActivity, device.address, name)
+                    renderAudioSinkSummary()
+                    dialog?.dismiss()
+                    Toast.makeText(
+                        this@MiniActivity,
+                        "已记住音频蓝牙：$name",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+            row.addView(TextView(this).apply {
+                text = name
+                setTextColor(color(R.color.text_heading))
+                textSize = 15f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            })
+            row.addView(TextView(this).apply {
+                text = buildString {
+                    append(kind)
+                    if (live) append(" · 当前已连接")
+                    if (selected) append(" · 已选")
+                    append("\n").append(device.address)
+                }
+                setTextColor(
+                    if (isAudioBluetooth(device)) color(R.color.success) else color(R.color.text_body),
+                )
+                textSize = 11f
+                setPadding(0, dp(2), 0, 0)
+            })
+            content.addView(
+                row,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(6) },
+            )
+        }
+        val scroll = ScrollView(this).apply {
+            addView(
+                content,
+                android.view.ViewGroup.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+        dialog = CarDialogs.builder(this)
+            .setTitle("选择车机音频蓝牙")
+            .setMessage("点一个设备设为音频蓝牙，骑投只会对这个地址自动重连。")
+            .setView(scroll)
             .setNeutralButton("清除选择") { _, _ ->
                 AudioSinkPrefs.clear(this)
                 renderAudioSinkSummary()
             }
             .setNegativeButton("取消", null)
-            .show()
+            .create()
+        dialog.show()
     }
 
     @android.annotation.SuppressLint("MissingPermission")
