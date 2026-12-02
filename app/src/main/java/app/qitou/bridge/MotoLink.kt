@@ -90,8 +90,13 @@ class MotoLink(
                 log("[PXC] start failed: ${error.javaClass.simpleName}: ${error.message}")
                 val port = lastBindFailurePort
                 if (error is BindException && port != null) {
-                    MiniState.update("PXC 端口 $port 被占用，正在退避重试")
-                    MiniState.setPxc("PXC 端口 $port 被占用，将退避重试", Stage.ERROR)
+                    log(
+                        "[PXC] port $port busy — official ZEEHO/CFMOTO app may still hold it",
+                    )
+                    MiniState.update(
+                        "PXC 端口 $port 被占用：请强行停止官方 ZEEHO/CFMOTO App 后重试",
+                    )
+                    MiniState.setPxc("PXC 端口 $port 被占用 · 官方 App 可能占用", Stage.ERROR)
                 } else {
                     MiniState.update("PXC 启动失败")
                     MiniState.setPxc("PXC 启动失败", Stage.ERROR)
@@ -199,8 +204,13 @@ class MotoLink(
                     )
                     if (error is BindException) {
                         lastBindFailurePort = port
-                        MiniState.setPxc("PXC 端口 $port 被占用，正在退避重试", Stage.ERROR)
-                        MiniState.update("PXC 端口 $port 被占用，正在检查占用方")
+                        log(
+                            "[PXC] port $port busy — official ZEEHO/CFMOTO app may still hold it",
+                        )
+                        MiniState.setPxc("PXC 端口 $port 被占用 · 官方 App 可能占用", Stage.ERROR)
+                        MiniState.update(
+                            "PXC 端口 $port 被占用：请强行停止官方 ZEEHO/CFMOTO App，等待自动重试",
+                        )
                         PxcPortDiagnostics.describe(context, port).forEach { line -> log(line) }
                     }
                     closeBikeConnections()
@@ -798,9 +808,9 @@ class MotoLink(
                     val port = lastBindFailurePort
                     MiniState.setPxc(
                         if (port != null) {
-                            "PXC 端口 $port 仍被占用，稍后重试"
+                            "PXC 端口 $port 仍被占用 · 请关官方 App"
                         } else {
-                            "PXC 端口仍被占用，稍后重试"
+                            "PXC 端口仍被占用 · 请关官方 App"
                         },
                         Stage.ERROR,
                     )
