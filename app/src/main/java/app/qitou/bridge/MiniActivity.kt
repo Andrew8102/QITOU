@@ -69,6 +69,7 @@ class MiniActivity : ComponentActivity() {
     private lateinit var advancedToggleButton: Button
     private lateinit var carPlusHint: TextView
     private lateinit var instrumentSelectorButton: Button
+    private lateinit var ninebotPairingButton: Button
     private var instrumentMenu: PopupWindow? = null
     private lateinit var displayProfileSummary: TextView
     private lateinit var carlifeSourceSummary: TextView
@@ -112,6 +113,29 @@ class MiniActivity : ComponentActivity() {
     private var settingsDialog: AlertDialog? = null
     private var wifiFallbackDialog: AlertDialog? = null
     private var p2pConnector: MotoP2p? = null
+    private var ninebotPairingDialog: AlertDialog? = null
+    private var ninebotPermissionAction: (() -> Unit)? = null
+    private val ninebotPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        val action = ninebotPermissionAction
+        ninebotPermissionAction = null
+        val denied = grants.filterValues { !it }.keys
+        when {
+            grants.isEmpty() -> Unit
+            denied.isEmpty() -> action?.invoke()
+            denied.any { !shouldShowRequestPermissionRationale(it) } ->
+                CarDialogs.builder(this)
+                    .setTitle("九号车辆权限未开启")
+                    .setMessage("蓝牙开屏需要相关权限。也可以用九号出行开启导航后走普通 Wi-Fi 投送。")
+                    .setNegativeButton("关闭", null)
+                    .setPositiveButton("打开应用设置") { _, _ ->
+                        startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            android.net.Uri.fromParts("package", packageName, null)))
+                    }.show()
+            else -> Toast.makeText(this, "九号蓝牙功能未授权，仍可使用普通 Wi-Fi 投送", Toast.LENGTH_LONG).show()
+        }
+    }
     private var attached = false
     private var lastX = 0
     private var lastY = 0
@@ -219,6 +243,8 @@ class MiniActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        ninebotPairingDialog?.dismiss()
+        NinebotWakeSession.cancelUnclaimed(onlyUnbound = true)
         instrumentMenu?.dismiss()
         instrumentMenu = null
         MiniState.listener = null
@@ -546,6 +572,10 @@ class MiniActivity : ComponentActivity() {
             instrumentSelectorButton,
             linearParams(height = 52, bottom = 5),
         )
+        ninebotPairingButton = secondaryButton("九号蓝牙配对 / 唤醒") {
+            withNinebotPermissions(NinebotVehicleBle.permissions(scan = true), ::showNinebotPairing)
+        }
+        hero.addView(ninebotPairingButton, linearParams(height = 44, bottom = 5))
         carPlusHint = TextView(this).apply {
             setTextColor(color(R.color.text_body))
             textSize = 11f
@@ -2588,6 +2618,7 @@ class MiniActivity : ComponentActivity() {
         reconnectPending = true
         val restartLocalOnly = MiniState.localOnly
         val restartLocalCarLife = MiniState.localCarLife
+        val restartNinebotWake = NinebotWakeSession.isClaimed
         localCarLifeFullscreenOpened = false
         MiniState.update("正在完整重启连接", 0)
         MiniState.log("[CAR+] manual reconnect requested")
@@ -2598,6 +2629,7 @@ class MiniActivity : ComponentActivity() {
             attempt = 0,
             restartLocalOnly = restartLocalOnly,
             restartLocalCarLife = restartLocalCarLife,
+            restartNinebotWake = restartNinebotWake,
         )
     }
 
@@ -2605,6 +2637,7 @@ class MiniActivity : ComponentActivity() {
         attempt: Int,
         restartLocalOnly: Boolean,
         restartLocalCarLife: Boolean,
+        restartNinebotWake: Boolean,
     ) {
         if (MiniState.serviceActive && attempt < 20) {
             Handler(Looper.getMainLooper()).postDelayed({
@@ -2613,6 +2646,7 @@ class MiniActivity : ComponentActivity() {
                     attempt + 1,
                     restartLocalOnly,
                     restartLocalCarLife,
+                    restartNinebotWake,
                 )
             }, 100)
             return
@@ -2626,6 +2660,8 @@ class MiniActivity : ComponentActivity() {
                     sourceOnly = true,
                     localCarLife = restartLocalCarLife,
                 )
+            } else if (restartNinebotWake && InstrumentSelectionStore.load(this).isNinebotProjection) {
+                withNinebotPermissions(NinebotVehicleBle.permissions(scan = true), ::showNinebotPairing)
             } else {
                 requestNotificationThenStart()
             }
@@ -2640,13 +2676,14 @@ class MiniActivity : ComponentActivity() {
         return requested
     }
 
-    private fun launchBridge() {
-        startCarLifeInput(sourceOnly = false)
+    private fun launchBridge(ninebotWakeId: Long = 0L) {
+        startCarLifeInput(sourceOnly = false, ninebotWakeId = ninebotWakeId)
     }
 
     private fun startCarLifeInput(
         sourceOnly: Boolean,
         localCarLife: Boolean = false,
+        ninebotWakeId: Long = 0L,
     ) {
         if (CarPlusLauncher.canUseHonorLocalPresentation(this)) {
             MiniState.update("请在荣耀车联页面点击“开始连接”")
@@ -2663,6 +2700,7 @@ class MiniActivity : ComponentActivity() {
             this,
             sourceOnly = sourceOnly,
             localCarLife = localCarLife,
+            ninebotWakeId = ninebotWakeId,
         )
         CarPlusLauncher.launch(
             this,
@@ -2786,12 +2824,136 @@ class MiniActivity : ComponentActivity() {
             .show()
     }
 
-    private fun showP2pPairing() {
+    private fun withNinebotPermissions(required: Array<String>, action: () -> Unit) {
+        if (ninebotPermissionAction != null) return
+        val missing = required.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isEmpty()) {
+            action()
+            return
+        }
+        val request = {
+            ninebotPermissionAction = action
+            val permissions = if (Manifest.permission.ACCESS_FINE_LOCATION in missing) {
+                (missing + Manifest.permission.ACCESS_COARSE_LOCATION).distinct().toTypedArray()
+            } else missing.toTypedArray()
+            ninebotPermissionLauncher.launch(permissions)
+        }
+        if (missing.any(::shouldShowRequestPermissionRationale)) {
+            CarDialogs.builder(this)
+                .setTitle("允许连接九号仪表")
+                .setMessage("需要附近设备权限来扫描、配对和连接你选中的仪表。也可以继续用普通 Wi-Fi 投送。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("继续授权") { _, _ -> request() }
+                .show()
+        } else request()
+    }
+
+    private fun showNinebotPairing() {
+        val model = InstrumentSelectionStore.load(this)
+        if (!model.isNinebotProjection || MiniState.serviceActive || isFinishing ||
+            isDestroyed || ninebotPairingDialog?.isShowing == true
+        ) return
+        val controller = NinebotWakeSession.controller(this)
+        val main = Handler(Looper.getMainLooper())
+        val statusView = bodyText("")
+        val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), 0, dp(20), dp(8))
+            addView(bodyText("首次：搜索并选择自己的车，等提示后再短按车上的 P 键。配对后可蓝牙唤醒，再核对并选择本车的 Wi‑Fi。"))
+            addView(statusView, linearParams(top = 8, bottom = 8))
+            addView(rows)
+        }
+        val dialog = CarDialogs.builder(this)
+            .setTitle("${model.label} · 蓝牙配对")
+            .setView(ScrollView(this).apply { addView(content) })
+            .setNegativeButton("关闭", null)
+            .create()
+        ninebotPairingDialog = dialog
+        var transferred = false
+        var lastState: NinebotBleState? = null
+        var wakeError: String? = null
+        val refresh = object : Runnable {
+            override fun run() {
+                if (!dialog.isShowing) return
+                val current = controller.state
+                if (lastState != current) {
+                    lastState = current
+                    statusView.text = wakeError ?: current.status
+                    rows.removeAllViews()
+                    val saved = current.saved
+                    if (saved != null) {
+                        rows.addView(bodyText("本机已配对：${saved.name}"), linearParams(bottom = 5))
+                        rows.addView(secondaryButton("蓝牙唤醒并搜索 Wi‑Fi") {
+                            val wifiPermission = if (Build.VERSION.SDK_INT >= 33)
+                                Manifest.permission.NEARBY_WIFI_DEVICES else Manifest.permission.ACCESS_FINE_LOCATION
+                            withNinebotPermissions(NinebotVehicleBle.permissions(scan = false) + wifiPermission) {
+                                if (!dialog.isShowing) return@withNinebotPermissions
+                                wakeError = null
+                                NinebotWakeSession.wake(this@MiniActivity, model) { id, message ->
+                                    if (id == null) {
+                                        wakeError = "$message。也可以先用九号出行开启投屏导航。"
+                                        statusView.text = wakeError
+                                    } else if (dialog.isShowing) {
+                                        transferred = true
+                                        dialog.dismiss()
+                                        showP2pPairing(id)
+                                    } else {
+                                        NinebotWakeSession.cancelUnclaimed(id)
+                                    }
+                                }
+                            }
+                        }.apply { isEnabled = !current.busy }, linearParams(height = 44, bottom = 5))
+                        rows.addView(secondaryButton("清除本机配对") {
+                            CarDialogs.builder(this@MiniActivity)
+                                .setTitle("清除九号本机配对？")
+                                .setMessage("只移除骑投保存的记录。再次使用蓝牙唤醒时需重新配对。")
+                                .setNegativeButton("取消", null)
+                                .setPositiveButton("清除") { _, _ -> controller.forget() }
+                                .show()
+                        }.apply { isEnabled = !current.busy }, linearParams(height = 44, bottom = 5))
+                    }
+                    rows.addView(secondaryButton(if (current.scanning) "正在搜索…" else "搜索九号车辆") {
+                        wakeError = null
+                        withNinebotPermissions(NinebotVehicleBle.permissions(scan = true)) {
+                            if (dialog.isShowing) controller.scan()
+                        }
+                    }.apply { isEnabled = !current.busy }, linearParams(height = 44, bottom = 5))
+                    current.devices.take(15).forEach { vehicle ->
+                        rows.addView(secondaryButton("配对 ${vehicle.name}") {
+                            wakeError = null
+                            withNinebotPermissions(NinebotVehicleBle.permissions(scan = false)) {
+                                if (dialog.isShowing) controller.pair(vehicle)
+                            }
+                        }.apply { isEnabled = !current.busy || current.scanning }, linearParams(height = 44, bottom = 5))
+                    }
+                }
+                main.postDelayed(this, 300L)
+            }
+        }
+        dialog.setOnDismissListener {
+            main.removeCallbacks(refresh)
+            if (ninebotPairingDialog === dialog) ninebotPairingDialog = null
+            if (!transferred) {
+                controller.cancelPairing()
+                NinebotWakeSession.cancelUnclaimed()
+            }
+        }
+        dialog.show()
+        refresh.run()
+    }
+
+    private fun showP2pPairing(ninebotWakeId: Long = 0L) {
+        if (ninebotWakeId != 0L && !NinebotWakeSession.waitingForWifi(ninebotWakeId)) {
+            Toast.makeText(this, "九号仪表唤醒已失效，请重新唤醒", Toast.LENGTH_LONG).show()
+            return
+        }
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) !=
             PackageManager.PERMISSION_GRANTED
         ) {
             Toast.makeText(this, "请先授予附近设备权限", Toast.LENGTH_LONG).show()
+            if (ninebotWakeId != 0L) NinebotWakeSession.cancelUnclaimed(ninebotWakeId)
             return
         }
         if (Build.VERSION.SDK_INT < 33 &&
@@ -2799,11 +2961,12 @@ class MiniActivity : ComponentActivity() {
             PackageManager.PERMISSION_GRANTED
         ) {
             Toast.makeText(this, "请先授予附近 Wi-Fi 权限", Toast.LENGTH_LONG).show()
+            if (ninebotWakeId != 0L) NinebotWakeSession.cancelUnclaimed(ninebotWakeId)
             return
         }
         if (MiniState.serviceActive) {
             CarPlusBridgeService.stop(this)
-            awaitServiceStopped(action = { showP2pPairing() })
+            awaitServiceStopped(action = { showP2pPairing(ninebotWakeId) })
             return
         }
         p2pConnector?.close()
@@ -2851,7 +3014,7 @@ class MiniActivity : ComponentActivity() {
         content.addView(peersView)
         var restartRequested = false
         val dialog = CarDialogs.builder(this)
-            .setTitle("搜索附近车机（P2P）")
+            .setTitle(if (ninebotWakeId != 0L) "选择本车仪表 Wi-Fi" else "搜索附近车机（P2P）")
             .setView(ScrollView(this).apply {
                 addView(content)
                 isFillViewport = true
@@ -2859,7 +3022,7 @@ class MiniActivity : ComponentActivity() {
             .setNegativeButton("重新搜索") { _, _ ->
                 restartRequested = true
                 Handler(Looper.getMainLooper()).postDelayed(
-                    { if (!isFinishing && !isDestroyed) showP2pPairing() },
+                    { if (!isFinishing && !isDestroyed) showP2pPairing(ninebotWakeId) },
                     150L,
                 )
             }
@@ -2879,6 +3042,7 @@ class MiniActivity : ComponentActivity() {
                 p2pConnector = null
             }
             if (!connectionSucceeded && !restartRequested && !isFinishing && !isDestroyed) {
+                if (ninebotWakeId != 0L) NinebotWakeSession.cancelUnclaimed(ninebotWakeId)
                 MiniState.setWifi("已取消连接车机 Wi-Fi", Stage.OFF)
                 MiniState.update("已取消连接车机 Wi-Fi")
             }
@@ -2893,13 +3057,24 @@ class MiniActivity : ComponentActivity() {
                 MiniState.setWifi("未发现车机 Wi-Fi", Stage.ERROR)
                 MiniState.update("未发现车机 Wi-Fi，请保持车机互联页面")
             } else {
-                showWaiting("已发现车机，请选择要连接的 Wi-Fi", waiting = false)
+                showWaiting(
+                    if (ninebotWakeId != 0L) "蓝牙已确认开屏，请核对仪表上显示的 Wi-Fi 名称"
+                    else "已发现车机，请选择要连接的 Wi-Fi",
+                    waiting = false,
+                )
                 MiniState.setWifi("已发现车机 Wi-Fi，等待选择", Stage.WAIT)
                 MiniState.update("请选择要连接的车机 Wi-Fi")
             }
-            peers.take(12).forEach { peer ->
+            val visiblePeers = if (ninebotWakeId != 0L) {
+                peers.sortedByDescending { it.name.startsWith("DIRECT-", ignoreCase = true) }.take(24)
+            } else peers.take(12)
+            visiblePeers.forEach { peer ->
                 peersView.addView(secondaryButton(peer.name) {
                     if (selectedPeer != null) return@secondaryButton
+                    if (ninebotWakeId != 0L && !NinebotWakeSession.waitingForWifi(ninebotWakeId)) {
+                        showWaiting("九号仪表唤醒已失效，请关闭后重新唤醒", waiting = false)
+                        return@secondaryButton
+                    }
                     selectedPeer = peer
                     showWaiting("正在连接 ${peer.name}，请稍候（通常需要 10–30 秒）…")
                     MiniState.setWifi("正在连接车机 Wi-Fi · ${peer.name}", Stage.WAIT)
@@ -2908,17 +3083,28 @@ class MiniActivity : ComponentActivity() {
                         peer = peer,
                         onConnected = { route, groupSsid ->
                             runOnUiThread {
+                                if (p2pConnector !== connector || !dialog.isShowing) return@runOnUiThread
                                 showWaiting("Wi-Fi 已连接，正在建立车机互联…")
                                 val current = MotoVehiclePrefs.load(this)
                                 val ssid = groupSsid.ifBlank {
-                                    current?.ssid?.takeIf(String::isNotBlank) ?: peer.name
+                                    if (ninebotWakeId != 0L) peer.name
+                                    else current?.ssid?.takeIf(String::isNotBlank) ?: peer.name
                                 }
-                                val vehicle = current?.copy(ssid = ssid, password = "")
-                                    ?: MotoVehicle.manual(ssid, "")
+                                val vehicle = if (ninebotWakeId != 0L) MotoVehicle.manual(ssid, "")
+                                else current?.copy(ssid = ssid, password = "") ?: MotoVehicle.manual(ssid, "")
+                                if (ninebotWakeId != 0L && !NinebotWakeSession.bindWifi(
+                                        ninebotWakeId, InstrumentSelectionStore.load(this), ssid,
+                                    )
+                                ) {
+                                    showWaiting("九号仪表唤醒已失效，请关闭后重新唤醒", waiting = false)
+                                    selectedPeer = null
+                                    return@runOnUiThread
+                                }
                                 if (vehicle == null ||
                                     !MotoVehiclePrefs.save(this, vehicle) ||
                                     !MotoWifi.adoptExternalNetwork(this, route, ssid)
                                 ) {
+                                    if (ninebotWakeId != 0L) NinebotWakeSession.cancelUnclaimed(ninebotWakeId)
                                     showWaiting(
                                         "P2P 已连接，但无法保存或绑定车机网络",
                                         waiting = false,
@@ -2934,7 +3120,15 @@ class MiniActivity : ComponentActivity() {
                                 MiniState.update("Wi-Fi 已连接，正在启动车机互联")
                                 connectionSucceeded = true
                                 dialog.dismiss()
-                                startWifiThenBridge()
+                                if (ninebotWakeId != 0L) {
+                                    try {
+                                        launchBridge(ninebotWakeId)
+                                    } catch (error: IllegalStateException) {
+                                        NinebotWakeSession.cancelUnclaimed(ninebotWakeId)
+                                        MiniState.log("[NINEBOT] foreground launch failed: ${error.javaClass.simpleName}")
+                                        MiniState.setPxc("无法启动车机投送，请回到骑投重试", Stage.ERROR)
+                                    }
+                                } else startWifiThenBridge()
                             }
                         },
                         onError = { error ->
@@ -3242,8 +3436,10 @@ class MiniActivity : ComponentActivity() {
         val fourThreeSelected = InstrumentSelectionStore.load(this) ==
             InstrumentSelection.NINEBOT_FOUR_THREE && !MiniState.localOnly
         carPlusHint.text = when {
+            NinebotWakeSession.isClaimed ->
+                "本次使用九号蓝牙开屏；仪表退出后，请重新连接并蓝牙唤醒。"
             fourThreeSelected ->
-                "先启动骑投，再到九号出行开启投屏导航并切回。若划掉后台会退出投屏，请保留九号出行。"
+                "用九号出行开屏时，请保持其投屏导航会话；也可以改用骑投的蓝牙唤醒入口。"
             honorCarConnect ->
                 "点击后打开荣耀车联页面。"
             vivoCarConnect ->
@@ -3253,6 +3449,9 @@ class MiniActivity : ComponentActivity() {
             else -> "画面中断时可重新连接"
         }
         val selectedInstrument = InstrumentSelectionStore.load(this)
+        ninebotPairingButton.visibility = if (selectedInstrument.isNinebotProjection && !MiniState.serviceActive) {
+            View.VISIBLE
+        } else View.GONE
         if (::instrumentSelectorButton.isInitialized) {
             val selectionLabel = instrumentSelectionLabel(selectedInstrument)
             instrumentSelectorButton.text = "$selectionLabel  ▾"

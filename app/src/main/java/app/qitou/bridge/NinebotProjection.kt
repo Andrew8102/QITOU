@@ -682,6 +682,7 @@ class NinebotOutput(
             var heartbeatCounter = 0
             val jpegHeartbeatPacer = NinebotJpegHeartbeatPacer()
             var heartbeatSession = NinebotHeartbeatSession(profile.transport, began)
+            var jpegSendGate = NinebotJpegSendGate()
             var attachedRoute: MotoP2p.Route? = route
             var nextRouteCheck = began
             var reopenSockets = false
@@ -694,6 +695,7 @@ class NinebotOutput(
             var replies = 0
             val replyFormatsSeen = mutableSetOf<Int>()
             var noFrameWarned = false
+            var routeFrameSent = false
             var transientNetworkFailures = 0
             var lastTransientNetworkLogAt = 0L
             var lastLoopAt = began
@@ -781,6 +783,11 @@ class NinebotOutput(
                             attachedRoute = currentRoute
                             reopenSockets = false
                             heartbeatSession = NinebotHeartbeatSession(profile.transport, now)
+                            jpegSendGate = NinebotJpegSendGate()
+                            routeFrameSent = false
+                            if (profile.transport != InstrumentTransport.NINEBOT_JPEG_RTP) {
+                                pipeline.onBikeDataStart()
+                            }
                             nextHeartbeat = now
                             publish("${profile.label} · 等待新的车机回应", Stage.WAIT)
                             log("[NINEBOT] UDP rebound ${currentRoute.interfaceName} " +
@@ -848,6 +855,8 @@ class NinebotOutput(
                     val matched = heartbeatSession.receive(reply, now) ?: return@repeat
                     markHeartbeatReply(matched, reply)
                     if (profile.transport == InstrumentTransport.NINEBOT_JPEG_RTP) {
+                        // A matching generic reply can open the send gate, but never confirms decoding.
+                        jpegSendGate.onMatchedReply(now)
                         // NinebotDash also accepts the 20-byte generic reply in JPEG mode.
                         val pace = jpegHeartbeatPacer.recordReply(matched.counter, now)
                         if (pace != null && pace.startedDrainSkipTicks > 0) {
@@ -864,7 +873,11 @@ class NinebotOutput(
                     NinebotHeartbeatSession.Health.WAITING ->
                         publish("${profile.label} · 等待车机回应", Stage.WAIT)
                     NinebotHeartbeatSession.Health.RESPONDING ->
-                        publish("${profile.label} · 链路有回应，画面请看仪表", Stage.OK)
+                        if (routeFrameSent) {
+                            publish("${profile.label} · 已发送视频，仪表画面待确认", Stage.OK)
+                        } else {
+                            publish("${profile.label} · 仪表心跳已收到，等待视频首帧", Stage.WAIT)
+                        }
                     NinebotHeartbeatSession.Health.UNCONFIRMED ->
                         publish("${profile.label} · 通用心跳有回应，画面待确认", Stage.WAIT)
                     NinebotHeartbeatSession.Health.TIMED_OUT ->
@@ -872,10 +885,16 @@ class NinebotOutput(
                 }
 
                 if (profile.transport == InstrumentTransport.NINEBOT_JPEG_RTP) {
+                    val sendState = jpegSendGate.state(SystemClock.elapsedRealtime())
+                    if (sendState == NinebotJpegSendGate.State.LOST) {
+                        log("[NINEBOT] 4.3-inch heartbeat expired; ending JPEG output")
+                        publish("${profile.label} · 心跳中断，已停止送帧，请重新连接", Stage.ERROR)
+                        break
+                    }
                     // Don't burst queued frames after a pause; keep the most recent image at 10fps.
                     jpegFrames?.poll()?.let { latestJpeg = it }
                     val jpeg = latestJpeg
-                    if (jpeg != null && now >= nextJpegAt) {
+                    if (sendState == NinebotJpegSendGate.State.SENDING && jpeg != null && now >= nextJpegAt) {
                         nextJpegAt = now + 1_000L / profile.fps
                         val timestamp = System.currentTimeMillis() and 0xffff_ffffL
                         lastTimestamp = timestamp
@@ -895,6 +914,7 @@ class NinebotOutput(
                             sentPackets += packets
                             sentBytes += jpeg.size
                             sentFrames++
+                            routeFrameSent = true
                         } catch (error: IOException) {
                             if (!isTransientNetworkFailure(error)) throw error
                             reportTransientNetworkFailure("UDP 5012 视频", error, now)
@@ -907,6 +927,7 @@ class NinebotOutput(
                         val timestamp = (SystemClock.elapsedRealtime() - began).coerceAtLeast(0L)
                         lastTimestamp = timestamp
                         val key = encoded.keyFrame || NinebotRtpPacketizer.containsIdr(frame)
+                        if (!routeFrameSent && !key) return@let
                         try {
                             sentPackets += rtpPacketizer.writeFrame(
                                 annexB = frame,
@@ -927,6 +948,7 @@ class NinebotOutput(
                             }
                             sentBytes += frame.size
                             sentFrames++
+                            routeFrameSent = true
                         } catch (error: IOException) {
                             if (!isTransientNetworkFailure(error)) throw error
                             reportTransientNetworkFailure("UDP 5012 视频", error, now)
