@@ -128,6 +128,11 @@ https://github.com/xmz28/CarWithin
 The Android Ninebot 5-inch RTP, 7-inch KCP and 4.3-inch JPEG packetization
 implementations and UDP 5012/5013 transport are adapted from CarWithin's
 Android application under AGPL-3.0-only.
+NinebotVehicleBle.kt and NinebotBleProtocol.kt are adapted from CarWithin
+Android v1.0.7 (7a871cf5541b8dbbb03f260cc1754fdbb0434ff7), xmz28 and contributors.
+CarWithin credits NineCast Link for iOS (Margele), commit
+c0696d3d1aad2de2d7657a238b5c7fb915f01658, for BLE vehicle and navigation support:
+https://github.com/Margele/NineCast-iOS
 
 MOTO-HUB acknowledgement
 

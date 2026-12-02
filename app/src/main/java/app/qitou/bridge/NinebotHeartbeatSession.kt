@@ -21,7 +21,9 @@ internal class NinebotHeartbeatSession(
         val jpeg = NinebotJpegPacketizer.heartbeatReply(packet)
         val counter = jpeg?.counter ?: NinebotRtpPacketizer.heartbeatReply(packet) ?: return null
         val sentAt = sent.remove(counter) ?: return null
-        if (now - sentAt !in 0..TIMEOUT_MS) return null
+        val replyLimit = if (transport == InstrumentTransport.NINEBOT_JPEG_RTP)
+            NinebotJpegSendGate.TIMEOUT_MS else TIMEOUT_MS
+        if (now - sentAt !in 0L until replyLimit) return null
         val compatible = when (transport) {
             InstrumentTransport.NINEBOT_JPEG_RTP -> jpeg != null
             InstrumentTransport.NINEBOT_RTP -> jpeg == null && packet.size == 20

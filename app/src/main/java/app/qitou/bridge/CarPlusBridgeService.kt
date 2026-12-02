@@ -27,6 +27,10 @@ class CarPlusBridgeService : Service() {
     private var receiver: CarLifeReceiver? = null
     private var motoLink: MotoLink? = null
     private var ninebotOutput: NinebotOutput? = null
+    private val ninebotLock = Any()
+    @Volatile private var ninebotWakeFailure: String? = null
+    private var ninebotWakeRequired = false
+    private var ninebotWakeModel: InstrumentSelection? = null
     private var audioPlayer: MotoAudioPlayer? = null
     private var bluetoothKeeper: BluetoothA2dpKeeper? = null
     private var hostedProvisioner: EcBtpProvisioner? = null
@@ -76,7 +80,7 @@ class CarPlusBridgeService : Service() {
                 )
                 restartReceiverForSource(source, "manual selection")
             }
-            return START_STICKY
+            return if (ninebotWakeRequired) START_NOT_STICKY else START_STICKY
         }
         stopRequested = false
         connectionFailure = null
@@ -91,6 +95,21 @@ class CarPlusBridgeService : Service() {
             intent?.getBooleanExtra(EXTRA_LOCAL_CARLIFE, false) == true
         MiniState.localOnly = sourceOnly
         MiniState.localCarLife = localCarLife
+        ninebotWakeFailure = null
+        val wakeId = intent?.getLongExtra(EXTRA_NINEBOT_WAKE_ID, 0L) ?: 0L
+        ninebotWakeRequired = !sourceOnly && wakeId != 0L
+        ninebotWakeModel = null
+        if (ninebotWakeRequired) {
+            val selected = InstrumentSelectionStore.load(this)
+            if (NinebotWakeSession.claim(
+                    wakeId, selected, MotoVehiclePrefs.load(this)?.ssid, this, ::onNinebotWakeLost,
+                )
+            ) {
+                ninebotWakeModel = selected
+            } else {
+                onNinebotWakeLost("仪表开屏会话已失效，请重新蓝牙唤醒")
+            }
+        }
         if (sourceOnly) {
             val localScreen = LocalCarLifeDisplay.sourceForScreen(
                 resources.displayMetrics.widthPixels,
@@ -114,7 +133,7 @@ class CarPlusBridgeService : Service() {
         } else {
             connectVehicle()
         }
-        return START_STICKY
+        return if (ninebotWakeRequired) START_NOT_STICKY else START_STICKY
     }
 
     private fun connectVehicle() {
@@ -196,7 +215,8 @@ class CarPlusBridgeService : Service() {
         val instrumentProfile = if (sourceOnly) {
             null
         } else {
-            InstrumentProjectionProfiles.selected(applicationContext)
+            ninebotWakeModel?.let(InstrumentProjectionProfiles::forSelection)
+                ?: InstrumentProjectionProfiles.selected(applicationContext)
         }
         instrumentProfile?.let {
             MiniState.log(
@@ -246,7 +266,7 @@ class CarPlusBridgeService : Service() {
         val onReady: () -> Unit = {
             if (!videoLive) {
                 videoLive = true
-                if (!sourceOnly && motoLink?.isRunning != true) {
+                if (!sourceOnly && ninebotWakeFailure == null && motoLink?.isRunning != true) {
                     when (instrumentProfile?.transport) {
                         InstrumentTransport.NINEBOT_RTP ->
                             if (ninebotOutput?.isRunning != true) {
@@ -311,15 +331,11 @@ class CarPlusBridgeService : Service() {
                         "本地诊断",
                     )
                 } else if (instrumentProfile?.ninebotModel != null) {
-                    MiniState.update(
-                        "Ninebot 投送 · ${instrumentProfile.width}×" +
-                            "${instrumentProfile.height}@${instrumentProfile.fps}",
-                    )
-                    MiniState.setCar("Ninebot 投送已启动", Stage.OK)
+                    MiniState.setCar("手机车联画面已接收", Stage.OK)
                     updateNotification(
-                        "Ninebot RTP · ${instrumentProfile.width}×" +
+                        "九号车联画面 · ${instrumentProfile.width}×" +
                             "${instrumentProfile.height}@${instrumentProfile.fps}",
-                        "Ninebot RTP",
+                        "九号车联",
                     )
                 } else {
                     MiniState.update("手机车联画面已接收 · 等待车机画布")
@@ -366,7 +382,12 @@ class CarPlusBridgeService : Service() {
     private fun startNinebotOutput(
         pipe: MiniVideoPipeline,
         profile: InstrumentProjectionProfile,
-    ) {
+    ) = synchronized(ninebotLock) {
+        if (stopRequested || ninebotOutput?.isRunning == true) return
+        ninebotWakeFailure?.let {
+            MiniState.setPxc("九号 · $it", Stage.WAIT)
+            return
+        }
         NinebotOutput.closeActive()
         val route = resolveProjectionRoute()
         if (route == null) {
@@ -385,7 +406,7 @@ class CarPlusBridgeService : Service() {
                 )
             }
             MiniState.setOutputSize(profile.width, profile.height, profile.label)
-            MiniState.setCar("${profile.label} 投送已启动", Stage.OK)
+            MiniState.setPxc("${profile.label} · 正在启动仪表输出", Stage.WAIT)
             MiniState.update("${profile.label} · ${profile.width}×${profile.height}@${profile.fps}")
             runCatching { ninebotOutput?.stop() }
             ninebotOutput = NinebotOutput(
@@ -401,6 +422,16 @@ class CarPlusBridgeService : Service() {
             )
             MiniState.setPxc("Ninebot RTP 启动失败", Stage.ERROR)
             MiniState.update("Ninebot RTP 启动失败")
+        }
+    }
+
+    private fun onNinebotWakeLost(message: String) {
+        synchronized(ninebotLock) {
+            ninebotWakeFailure = message
+            runCatching { ninebotOutput?.stop() }
+            ninebotOutput = null
+            MiniState.setPxc("九号 · $message", Stage.WAIT)
+            MiniState.update("九号蓝牙开屏会话已结束")
         }
     }
 
@@ -534,11 +565,11 @@ class CarPlusBridgeService : Service() {
         } catch (_: Exception) {
         }
         motoLink = null
-        try {
-            ninebotOutput?.stop()
-        } catch (_: Exception) {
+        synchronized(ninebotLock) {
+            runCatching { ninebotOutput?.stop() }
+            ninebotOutput = null
         }
-        ninebotOutput = null
+        NinebotWakeSession.release(this)
         NinebotOutput.closeActive()
         try {
             audioPlayer?.stop()
@@ -714,6 +745,7 @@ class CarPlusBridgeService : Service() {
         const val ACTION_APPLY_CARLIFE_SOURCE = "app.qitou.bridge.APPLY_CARLIFE_SOURCE"
         const val EXTRA_SOURCE_ONLY = "source_only"
         const val EXTRA_LOCAL_CARLIFE = "local_carlife"
+        private const val EXTRA_NINEBOT_WAKE_ID = "ninebot_wake_id"
         const val EXTRA_SOURCE_WIDTH = "source_width"
         const val EXTRA_SOURCE_HEIGHT = "source_height"
         private const val CHANNEL = "qitou_bridge"
@@ -727,11 +759,13 @@ class CarPlusBridgeService : Service() {
             context: android.content.Context,
             sourceOnly: Boolean = false,
             localCarLife: Boolean = false,
+            ninebotWakeId: Long = 0L,
         ) {
             val intent = Intent(context, CarPlusBridgeService::class.java)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_SOURCE_ONLY, sourceOnly)
                 .putExtra(EXTRA_LOCAL_CARLIFE, localCarLife)
+                .putExtra(EXTRA_NINEBOT_WAKE_ID, ninebotWakeId)
             context.startForegroundService(intent)
         }
 
