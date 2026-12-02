@@ -12,7 +12,7 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.BindException
+import java.io.IOException
 import java.net.InetAddress
 import java.net.Inet4Address
 import java.net.InetSocketAddress
@@ -46,7 +46,6 @@ class MotoLink(
     @Volatile private var gateway: Inet4Address? = null
     @Volatile private var localIp: Inet4Address? = null
     @Volatile private var p2pInterface: String? = null
-    @Volatile private var lastBindFailurePort: Int? = null
     @Volatile private var captureSeen = false
     @Volatile private var frames = 0
     @Volatile private var lastBikeAt = 0L
@@ -88,16 +87,7 @@ class MotoLink(
                 supervisor()
             } catch (error: Exception) {
                 log("[PXC] start failed: ${error.javaClass.simpleName}: ${error.message}")
-                val port = lastBindFailurePort
-                if (error is BindException && port != null) {
-                    log(
-                        "[PXC] port $port busy — official ZEEHO/CFMOTO app may still hold it",
-                    )
-                    MiniState.update(
-                        "PXC 端口 $port 被占用：请强行停止官方 ZEEHO/CFMOTO App 后重试",
-                    )
-                    MiniState.setPxc("PXC 端口 $port 被占用 · 官方 App 可能占用", Stage.ERROR)
-                } else {
+                if (error !is PxcListenException) {
                     MiniState.update("PXC 启动失败")
                     MiniState.setPxc("PXC 启动失败", Stage.ERROR)
                 }
@@ -192,29 +182,21 @@ class MotoLink(
                     server.bind(InetSocketAddress(ip, port), 50)
                 } catch (error: Exception) {
                     runCatching { server.close() }
-                    val attempts = if (error is BindException) {
+                    val failure = PxcBindFailure.classify(error)
+                    val attempts = if (failure == PxcBindFailure.PORT_IN_USE) {
                         consecutiveBindFailures.incrementAndGet()
                     } else {
-                        consecutiveBindFailures.get()
+                        consecutiveBindFailures.set(0)
+                        0
                     }
                     log(
                         "[PXC] bind failed :$port on ${ip.hostAddress} " +
-                            "attempt=$attempts retry=${error.javaClass.simpleName}: " +
+                        "kind=$failure portRetries=$attempts ${error.javaClass.simpleName}: " +
                             (error.message ?: "no message"),
                     )
-                    if (error is BindException) {
-                        lastBindFailurePort = port
-                        log(
-                            "[PXC] port $port busy — official ZEEHO/CFMOTO app may still hold it",
-                        )
-                        MiniState.setPxc("PXC 端口 $port 被占用 · 官方 App 可能占用", Stage.ERROR)
-                        MiniState.update(
-                            "PXC 端口 $port 被占用：请强行停止官方 ZEEHO/CFMOTO App，等待自动重试",
-                        )
-                        PxcPortDiagnostics.describe(context, port).forEach { line -> log(line) }
-                    }
                     closeBikeConnections()
-                    throw error
+                    reportBindFailure(failure, port)
+                    throw PxcListenException(error)
                 }
                 servers += server
                 log("[PXC] bound :$port on ${ip.hostAddress}")
@@ -262,12 +244,29 @@ class MotoLink(
                 }
             }
             consecutiveBindFailures.set(0)
-            lastBindFailurePort = null
         }
         if (!running.get()) return
         log("[PXC] listening ${LISTEN_PORTS.joinToString()} on ${ip.hostAddress}")
         MiniState.setPxc("等待车机连接", Stage.WAIT)
     }
+
+    private fun reportBindFailure(failure: PxcBindFailure, port: Int) {
+        val (message, stage) = when (failure) {
+            PxcBindFailure.PORT_IN_USE ->
+                "PXC 端口 $port 被占用，请停止其他车机互联应用后重试" to Stage.ERROR
+            PxcBindFailure.ADDRESS_UNAVAILABLE ->
+                "车机 Wi-Fi 或热点地址已失效，等待网络恢复后重试" to Stage.WAIT
+            PxcBindFailure.OTHER ->
+                "无法监听 PXC 端口 $port，正在重试" to Stage.ERROR
+        }
+        MiniState.setPxc(message, stage)
+        MiniState.update(message)
+        if (failure == PxcBindFailure.PORT_IN_USE) {
+            PxcPortDiagnostics.describe(context, port).forEach { line -> log(line) }
+        }
+    }
+
+    private class PxcListenException(cause: Exception) : IOException(cause)
 
     private fun clientCount(): Int = synchronized(clients) { clients.size }
 
@@ -804,17 +803,6 @@ class MotoLink(
                 }
             } catch (error: Exception) {
                 log("[PXC] re-arm failed: ${error.javaClass.simpleName}: ${error.message}")
-                if (error is BindException) {
-                    val port = lastBindFailurePort
-                    MiniState.setPxc(
-                        if (port != null) {
-                            "PXC 端口 $port 仍被占用 · 请关官方 App"
-                        } else {
-                            "PXC 端口仍被占用 · 请关官方 App"
-                        },
-                        Stage.ERROR,
-                    )
-                }
             } finally {
                 rearming.set(false)
             }

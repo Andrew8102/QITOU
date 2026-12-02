@@ -17,11 +17,7 @@ import kotlin.concurrent.thread
 /**
  * Keeps the rider-selected Bluetooth audio link alive — and nothing else.
  *
- * The old code guessed by name and picked CFMOTO-1950 (the keyless-start module) as
- * the "bike audio" device, then retried A2DP connect forever. This version never
- * guesses: the rider picks the audio device once in settings (stored by MAC), and the
- * keeper only ever touches that address. Auto-connect is allowed again because the
- * target is now guaranteed to be an audio device, with a small backoff to avoid storms.
+ * Automatic requests require both an explicit selection and evidence of A2DP support.
  */
 class BluetoothA2dpKeeper(
     private val context: Context,
@@ -31,10 +27,8 @@ class BluetoothA2dpKeeper(
     private var worker: Thread? = null
     @Volatile private var proxy: BluetoothProfile? = null
     @Volatile private var profileRequested = false
-    private var connectionAttempts = 0
-    private var nextAttemptAt = 0L
-    private var lastReported: String? = null
-    private var loggedBonded = false
+    private val retry = A2dpSinkRetryState()
+    @Volatile private var lastReported: String? = null
     private val adapter: BluetoothAdapter? =
         context.getSystemService(BluetoothManager::class.java)?.adapter
     private val audioManager: AudioManager? =
@@ -74,8 +68,7 @@ class BluetoothA2dpKeeper(
                 try {
                     if (AudioVolumeStore.current.outputRoute != AudioOutputRoute.BIKE_BLUETOOTH) {
                         lastReported = null
-                        connectionAttempts = 0
-                        nextAttemptAt = 0L
+                        retry.select(null)
                         MiniState.setBluetooth("手机音频模式，不主动连接车机蓝牙", Stage.OFF)
                         Thread.sleep(5_000)
                         continue
@@ -113,31 +106,33 @@ class BluetoothA2dpKeeper(
             report("蓝牙未开启", Stage.ERROR)
             return
         }
-        ensureProfileProxy(a)
-        logBondedOnce(a)
-
         val sink = AudioSinkPrefs.load(context)
+        retry.select(sink?.address)
         if (sink == null) {
             report("请先在设置中选择音频蓝牙", Stage.WAIT)
             return
         }
         val device = runCatching {
-            a.bondedDevices.orEmpty().firstOrNull { it.address == sink.address }
+            A2dpSinkMatcher.find(sink.address, a.bondedDevices.orEmpty()) { it.address }
         }.getOrNull()
         if (device == null) {
             report("已选音频蓝牙未配对，请重新选择", Stage.ERROR)
             return
         }
 
-        // A2DP output from the audio policy is the authoritative "connected" signal.
-        if (isSinkConnected(sink)) {
-            connectionAttempts = 0
-            nextAttemptAt = 0L
+        ensureProfileProxy(a)
+        val service = proxy
+        val policyOutputs = connectedA2dpOutputs()
+        val profileDevices = runCatching { service?.connectedDevices.orEmpty() }
+            .getOrDefault(emptyList())
+        if (A2dpSinkMatcher.find(sink.address, policyOutputs) { it.address } != null ||
+            A2dpSinkMatcher.find(sink.address, profileDevices) { it.address } != null
+        ) {
+            retry.markConnected()
             report("A2DP 已连接 · ${sink.name}", Stage.OK)
             return
         }
 
-        val service = proxy
         if (service == null) {
             report("A2DP 服务未就绪", Stage.WAIT)
             return
@@ -146,38 +141,39 @@ class BluetoothA2dpKeeper(
         val state = A2dpReconnectPolicy.mapState(rawState)
         when (state) {
             A2dpLinkState.CONNECTED -> {
-                connectionAttempts = 0
-                nextAttemptAt = 0L
+                retry.markConnected()
                 report("A2DP 已连接 · ${sink.name}", Stage.OK)
             }
             A2dpLinkState.CONNECTING -> report("A2DP 连接中 · ${sink.name}", Stage.WAIT)
             A2dpLinkState.DISCONNECTING -> report("A2DP 正在断开 · ${sink.name}", Stage.WAIT)
             A2dpLinkState.UNKNOWN -> report("正在读取 A2DP 状态", Stage.WAIT)
             A2dpLinkState.DISCONNECTED -> {
+                val advertisesA2dp = device.hasCachedA2dpSink()
+                if (!retry.isVerified(advertisesA2dp)) {
+                    report("请先在系统蓝牙中连接 ${sink.name} 的媒体音频", Stage.WAIT)
+                    return
+                }
+                if (policyOutputs.isNotEmpty() || profileDevices.isNotEmpty()) {
+                    report("其他蓝牙音频设备已连接，请在系统中切换到 ${sink.name}", Stage.WAIT)
+                    return
+                }
                 val now = SystemClock.elapsedRealtime()
-                if (A2dpReconnectPolicy.shouldRequest(
-                        state = state,
-                        attempts = connectionAttempts,
-                        now = now,
-                        nextAttemptAt = nextAttemptAt,
-                    )
-                ) {
-                    connectionAttempts++
+                if (retry.shouldRequest(state, now, advertisesA2dp)) {
+                    if (AudioSinkPrefs.load(context)?.address != sink.address ||
+                        AudioVolumeStore.current.outputRoute != AudioOutputRoute.BIKE_BLUETOOTH ||
+                        !running
+                    ) return
+                    retry.recordAttempt(now)
                     val accepted = requestConnect(device, sink.name)
-                    nextAttemptAt = if (connectionAttempts >= A2dpReconnectPolicy.MAX_ATTEMPTS) {
-                        Long.MAX_VALUE
-                    } else {
-                        now + A2dpReconnectPolicy.delayAfterAttempt(connectionAttempts)
-                    }
                     report(
                         if (accepted) {
-                            "音频蓝牙未连接，已请求第 $connectionAttempts 次"
+                            "音频蓝牙未连接，已请求第 ${retry.attempts} 次"
                         } else {
                             "音频蓝牙请求被拒绝，请在系统蓝牙中连接"
                         },
                         if (accepted) Stage.WAIT else Stage.ERROR,
                     )
-                } else if (connectionAttempts >= A2dpReconnectPolicy.MAX_ATTEMPTS) {
+                } else if (retry.attempts >= A2dpReconnectPolicy.MAX_ATTEMPTS) {
                     report("音频蓝牙未连接，请在系统蓝牙中手动连接 · ${sink.name}", Stage.WAIT)
                 } else {
                     report("等待重试音频蓝牙 · ${sink.name}", Stage.WAIT)
@@ -202,37 +198,11 @@ class BluetoothA2dpKeeper(
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun isSinkConnected(sink: AudioSinkPrefs.Sink): Boolean {
-        val fromPolicy = connectedA2dpOutputs().any { info ->
-            info.address == sink.address ||
-                (info.address.isNullOrEmpty() && info.productName?.toString() == sink.name)
-        }
-        if (fromPolicy) return true
-        return runCatching {
-            proxy?.connectedDevices.orEmpty().any { it.address == sink.address }
-        }.getOrDefault(false)
-    }
-
     private fun connectedA2dpOutputs(): List<AudioDeviceInfo> = runCatching {
         audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             ?.filter { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
             .orEmpty()
     }.getOrDefault(emptyList())
-
-    @SuppressLint("MissingPermission")
-    private fun logBondedOnce(a: BluetoothAdapter) {
-        if (loggedBonded) return
-        loggedBonded = true
-        val detail = runCatching {
-            a.bondedDevices.orEmpty().joinToString(", ") { device ->
-                val cls = runCatching { device.bluetoothClass }.getOrNull()
-                val major = cls?.majorDeviceClass?.let { "0x%02x".format(it) } ?: "?"
-                "${safeDeviceName(device) ?: "?"}(major=$major, ${device.address})"
-            }
-        }.getOrDefault("")
-        if (detail.isNotEmpty()) log("[BT] bonded devices: $detail")
-    }
 
     private fun requestConnect(device: BluetoothDevice, name: String): Boolean {
         if (!hasBluetoothPermission()) {
@@ -245,7 +215,7 @@ class BluetoothA2dpKeeper(
                 .invoke(service, device)
             val accepted = result !is Boolean || result as Boolean
             log(
-                "[BT] A2DP request attempt=$connectionAttempts " +
+                "[BT] A2DP request attempt=${retry.attempts} " +
                     "accepted=$accepted device=$name",
             )
             accepted
@@ -267,12 +237,6 @@ class BluetoothA2dpKeeper(
         Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
             context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) ==
             PackageManager.PERMISSION_GRANTED
-
-    @SuppressLint("MissingPermission")
-    private fun safeDeviceName(device: BluetoothDevice): String? {
-        if (!hasBluetoothPermission()) return null
-        return runCatching { device.name }.getOrNull()
-    }
 
     fun stop() {
         running = false

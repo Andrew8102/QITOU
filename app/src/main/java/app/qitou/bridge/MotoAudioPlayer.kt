@@ -34,6 +34,9 @@ class MotoAudioPlayer(
     private var activeRouteId = -1
     private var ducking = false
     @Volatile private var settings = AudioVolumeStore.current
+    private val stopObservingSink = AudioSinkPrefs.observeSelection(appContext) {
+        refreshRouteAndVolumes()
+    }
 
     private val settingsListener: (AudioVolumeSettings) -> Unit = { value ->
         main.post {
@@ -216,15 +219,7 @@ class MotoAudioPlayer(
         if (effectiveRoute() != AudioOutputRoute.BIKE_BLUETOOTH) return null
         val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             .filter { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
-        // Prefer the exact device the rider picked; never guess among A2DP outputs.
-        val sink = AudioSinkPrefs.load(appContext)
-        if (sink != null) {
-            outputs.firstOrNull { it.address == sink.address }?.let { return it }
-        }
-        val savedName = MotoVehiclePrefs.load(appContext)?.displayName
-        return outputs.sortedByDescending {
-            DashboardBluetoothMatcher.score(it.productName?.toString(), savedName)
-        }.firstOrNull()
+        return A2dpSinkMatcher.find(AudioSinkPrefs.load(appContext)?.address, outputs) { it.address }
     }
 
     private fun applyRouteLocked(device: AudioDeviceInfo?) {
@@ -267,7 +262,11 @@ class MotoAudioPlayer(
         MiniState.setAudio(
             when (effectiveRoute()) {
                 AudioOutputRoute.PHONE -> "手机默认音频路由不可用"
-                AudioOutputRoute.BIKE_BLUETOOTH -> "车机蓝牙未连接（需要 A2DP）"
+                AudioOutputRoute.BIKE_BLUETOOTH -> if (AudioSinkPrefs.load(appContext) == null) {
+                    "请在设置中选择车机音频蓝牙"
+                } else {
+                    "所选车机蓝牙不可用，请在系统蓝牙中确认媒体音频已连接"
+                }
             },
             Stage.ERROR,
         )
@@ -349,6 +348,7 @@ class MotoAudioPlayer(
     }
 
     fun stop() {
+        stopObservingSink()
         if (AudioVolumeStore.listener === settingsListener) {
             AudioVolumeStore.listener = null
         }

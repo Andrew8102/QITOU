@@ -2,9 +2,6 @@ package app.qitou.bridge
 
 import android.Manifest
 import android.app.AlertDialog
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothClass
-import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -3525,8 +3522,8 @@ class MiniActivity : ComponentActivity() {
                 .setTitle("没有可选的蓝牙设备")
                 .setMessage(
                     "系统里没有已配对的蓝牙设备。\n\n" +
-                        "请先到系统蓝牙设置里配对车机的音频蓝牙（通常叫 ZEEHO-xxxxxx 或 CFMOTO-Audio），" +
-                        "再回来选择。无感启动的 CFMOTO-1950 不是音频设备，不用选。",
+                    "请先到系统蓝牙设置里配对车机的媒体音频设备，再回来选择。" +
+                        "无感启动或解锁用的蓝牙模块不需要选择。",
                 )
                 .setPositiveButton("打开蓝牙设置") { _, _ ->
                     SystemLinks.openBluetoothSettings(this)
@@ -3540,17 +3537,17 @@ class MiniActivity : ComponentActivity() {
                 .getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS)
                 .filter { it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
         }.getOrDefault(emptyList())
-        val sorted = bonded.sortedWith(
-            compareByDescending<BluetoothDevice> { isAudioBluetooth(it) }
-                .thenBy { runCatching { it.name }.getOrNull().orEmpty() },
+        val sorted = bonded.mapNotNull { device ->
+            val address = A2dpSinkMatcher.normalize(device.address) ?: return@mapNotNull null
+            val name = runCatching { device.name }.getOrNull()?.ifBlank { null } ?: address
+            val live = A2dpSinkMatcher.find(address, connected) { it.address } != null
+            AudioSinkChoice(address, name, live, live || device.hasCachedA2dpSink())
+        }.sortedWith(
+            compareByDescending<AudioSinkChoice> { it.live }
+                .thenByDescending { it.verified }
+                .thenBy { it.name },
         )
-        MiniState.log(
-            "[BT] picker bonded=${bonded.size} a2dpOutputs=${connected.size} devices=" +
-                bonded.joinToString { device ->
-                    val n = runCatching { device.name }.getOrNull() ?: "?"
-                    "$n(${device.address})"
-                },
-        )
+        MiniState.log("[BT] picker bonded=${bonded.size} a2dpOutputs=${connected.size}")
         val current = AudioSinkPrefs.load(this)
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -3564,30 +3561,22 @@ class MiniActivity : ComponentActivity() {
             setPadding(0, 0, 0, dp(6))
         })
         var dialog: android.app.AlertDialog? = null
-        sorted.forEach { device ->
-            val name = runCatching { device.name }.getOrNull()?.ifBlank { null } ?: device.address
-            val live = connected.any { info ->
-                info.address == device.address ||
-                    (info.address.isNullOrEmpty() &&
-                        info.productName?.toString()?.equals(name, ignoreCase = true) == true)
-            }
-            val selected = current?.address == device.address
-            val kind = when {
-                isAudioBluetooth(device) -> "音频设备"
-                else -> "非音频 · 不建议选"
-            }
+        sorted.forEach { choice ->
+            val (address, name, live, verified) = choice
+            val selected = current?.address == address
+            val kind = if (verified) "支持蓝牙媒体音频" else "未确认媒体音频 · 请在系统蓝牙中验证"
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(14), dp(10), dp(14), dp(10))
                 setBackground(rounded(color(R.color.dialog_input_surface), 12))
                 isClickable = true
                 setOnClickListener {
-                    AudioSinkPrefs.save(this@MiniActivity, device.address, name)
+                    AudioSinkPrefs.save(this@MiniActivity, address, name)
                     renderAudioSinkSummary()
                     dialog?.dismiss()
                     Toast.makeText(
                         this@MiniActivity,
-                        "已记住音频蓝牙：$name",
+                        if (verified) "已记住音频蓝牙：$name" else "已记住 $name，请先在系统蓝牙中连接媒体音频",
                         Toast.LENGTH_SHORT,
                     ).show()
                 }
@@ -3603,10 +3592,10 @@ class MiniActivity : ComponentActivity() {
                     append(kind)
                     if (live) append(" · 当前已连接")
                     if (selected) append(" · 已选")
-                    append("\n").append(device.address)
+                    append("\n").append(address)
                 }
                 setTextColor(
-                    if (isAudioBluetooth(device)) color(R.color.success) else color(R.color.text_body),
+                    if (verified) color(R.color.success) else color(R.color.text_body),
                 )
                 textSize = 11f
                 setPadding(0, dp(2), 0, 0)
@@ -3630,31 +3619,27 @@ class MiniActivity : ComponentActivity() {
         }
         dialog = CarDialogs.builder(this)
             .setTitle("选择车机音频蓝牙")
-            .setMessage("点一个设备设为音频蓝牙，骑投只会对这个地址自动重连。")
+            .setMessage("优先选择已连接的车机媒体音频。骑投仅在确认设备支持媒体音频后尝试重连。")
             .setView(scroll)
             .setNeutralButton("清除选择") { _, _ ->
                 AudioSinkPrefs.clear(this)
                 renderAudioSinkSummary()
             }
+            .setPositiveButton("系统蓝牙设置") { _, _ -> SystemLinks.openBluetoothSettings(this) }
             .setNegativeButton("取消", null)
             .create()
         dialog.show()
     }
 
-    @android.annotation.SuppressLint("MissingPermission")
-    private fun isAudioBluetooth(device: BluetoothDevice): Boolean {
-        val cls = runCatching { device.bluetoothClass }.getOrNull() ?: return false
-        return cls.majorDeviceClass == BluetoothClass.Device.Major.AUDIO_VIDEO ||
-            cls.hasService(BluetoothClass.Service.AUDIO)
-    }
+    private data class AudioSinkChoice(val address: String, val name: String, val live: Boolean, val verified: Boolean)
 
     private fun renderAudioSinkSummary() {
         if (!::audioSinkSummary.isInitialized) return
         val sink = AudioSinkPrefs.load(this)
         audioSinkSummary.text = if (sink == null) {
-            "未选择音频蓝牙：不会自动连接。点上面按钮选一次，之后自动重连。"
+            "未选择音频蓝牙。选定车机媒体音频后，骑投才会尝试连接。"
         } else {
-            "已选：${sink.name} · 以后只对这个设备自动重连"
+            "已选：${sink.name} · 仅向此设备输出车机音频"
         }
     }
 
