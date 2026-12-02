@@ -2,6 +2,10 @@ package app.qitou.bridge
 
 import android.Manifest
 import android.app.AlertDialog
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothClass
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
@@ -74,6 +78,7 @@ class MiniActivity : ComponentActivity() {
     private lateinit var phoneRouteButton: Button
     private lateinit var bikeRouteButton: Button
     private lateinit var audioRouteHint: TextView
+    private lateinit var audioSinkSummary: TextView
     private lateinit var preview: TextureView
     private var previewSurface: Surface? = null
     private lateinit var previewHint: TextView
@@ -154,6 +159,13 @@ class MiniActivity : ComponentActivity() {
             renderAudioRouteButtons()
             showBluetoothPermissionRecovery()
         }
+    }
+
+    private val audioSinkPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) showAudioSinkPicker()
+        else Toast.makeText(this, "需要蓝牙权限才能选择音频设备", Toast.LENGTH_SHORT).show()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -1033,6 +1045,16 @@ class MiniActivity : ComponentActivity() {
             setPadding(0, dp(4), 0, 0)
         }
         audioBody.addView(audioRouteHint)
+        audioSinkSummary = TextView(this).apply {
+            setTextColor(color(R.color.text_body))
+            textSize = 11f
+            setLineSpacing(0f, 1.15f)
+            setPadding(0, dp(6), 0, 0)
+        }
+        audioBody.addView(audioSinkSummary)
+        audioBody.addView(secondaryButton("选择音频蓝牙（第一次手动选）") {
+            requestAudioSinkPicker()
+        }, linearParams(height = 44, top = 6))
         audioCard.addView(audioBody)
         panel.addView(audioCard, linearParams(bottom = 16))
 
@@ -2373,6 +2395,7 @@ class MiniActivity : ComponentActivity() {
             MiniState.setAudio("车机蓝牙 · 需要 A2DP", Stage.WAIT)
         }
         renderAudioRouteButtons()
+        if (AudioSinkPrefs.load(this) == null) showAudioSinkPicker()
     }
 
     private fun showBluetoothPermissionRecovery() {
@@ -3473,6 +3496,82 @@ class MiniActivity : ComponentActivity() {
         setOnClickListener { click() }
     }
 
+    private fun requestAudioSinkPicker() {
+        if (Build.VERSION.SDK_INT < 31 ||
+            checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            showAudioSinkPicker()
+            return
+        }
+        audioSinkPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun showAudioSinkPicker() {
+        val adapter = getSystemService(BluetoothManager::class.java)?.adapter
+        if (adapter == null) {
+            Toast.makeText(this, "手机不支持蓝牙", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val bonded = runCatching { adapter.bondedDevices.orEmpty().toList() }
+            .getOrDefault(emptyList())
+        if (bonded.isEmpty()) {
+            Toast.makeText(this, "没有已配对的蓝牙设备，请先在系统蓝牙中配对", Toast.LENGTH_LONG).show()
+            return
+        }
+        val connected = runCatching {
+            getSystemService(android.media.AudioManager::class.java)
+                .getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS)
+                .filter { it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+                .mapNotNull { it.address }
+                .toSet()
+        }.getOrDefault(emptySet())
+        val sorted = bonded.sortedWith(
+            compareByDescending<BluetoothDevice> { isAudioBluetooth(it) }
+                .thenBy { runCatching { it.name }.getOrNull().orEmpty() },
+        )
+        val labels = sorted.map { device ->
+            val name = runCatching { device.name }.getOrNull()?.ifBlank { null } ?: device.address
+            val kind = if (isAudioBluetooth(device)) "音频设备" else "非音频，不建议选"
+            val state = if (device.address in connected) " · 当前已连接" else ""
+            "$name  ·  $kind$state"
+        }.toTypedArray()
+        CarDialogs.builder(this)
+            .setTitle("选择车机音频蓝牙")
+            .setMessage("选你平时放音乐的那个设备，不要选无感启动。骑投只会对选中的地址自动重连。")
+            .setItems(labels) { _, which ->
+                val device = sorted[which]
+                val name = runCatching { device.name }.getOrNull()?.ifBlank { null } ?: device.address
+                AudioSinkPrefs.save(this, device.address, name)
+                renderAudioSinkSummary()
+                Toast.makeText(this, "已记住音频蓝牙：$name", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("清除选择") { _, _ ->
+                AudioSinkPrefs.clear(this)
+                renderAudioSinkSummary()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun isAudioBluetooth(device: BluetoothDevice): Boolean {
+        val cls = runCatching { device.bluetoothClass }.getOrNull() ?: return false
+        return cls.majorDeviceClass == BluetoothClass.Device.Major.AUDIO_VIDEO ||
+            cls.hasService(BluetoothClass.Service.AUDIO)
+    }
+
+    private fun renderAudioSinkSummary() {
+        if (!::audioSinkSummary.isInitialized) return
+        val sink = AudioSinkPrefs.load(this)
+        audioSinkSummary.text = if (sink == null) {
+            "未选择音频蓝牙：不会自动连接。点上面按钮选一次，之后自动重连。"
+        } else {
+            "已选：${sink.name} · 以后只对这个设备自动重连"
+        }
+    }
+
     private fun renderAudioRouteButtons() {
         if (!::phoneRouteButton.isInitialized || !::bikeRouteButton.isInitialized) return
         val phoneSelected =
@@ -3489,9 +3588,10 @@ class MiniActivity : ComponentActivity() {
                 "本地 CarLife 始终使用手机音频；默认跟随手机当前媒体设备（扬声器或耳机）。"
             } else {
                 "“手机”跟随系统当前媒体输出（扬声器或耳机）；" +
-                    "“车机蓝牙”仅使用已连接的摩托车 A2DP。"
+                    "“车机蓝牙”只使用你下面选中的那个音频蓝牙，不会碰无感启动模块。"
             }
         }
+        renderAudioSinkSummary()
         renderAudioSummary()
     }
 

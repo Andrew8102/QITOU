@@ -214,13 +214,17 @@ class MotoAudioPlayer(
 
     private fun resolveExplicitDevice(): AudioDeviceInfo? {
         if (effectiveRoute() != AudioOutputRoute.BIKE_BLUETOOTH) return null
-        val savedName = MotoVehiclePrefs.load(appContext)?.displayName
-        return audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             .filter { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
-            .sortedByDescending {
-                DashboardBluetoothMatcher.score(it.productName?.toString(), savedName)
-            }
-            .firstOrNull()
+        // Prefer the exact device the rider picked; never guess among A2DP outputs.
+        val sink = AudioSinkPrefs.load(appContext)
+        if (sink != null) {
+            outputs.firstOrNull { it.address == sink.address }?.let { return it }
+        }
+        val savedName = MotoVehiclePrefs.load(appContext)?.displayName
+        return outputs.sortedByDescending {
+            DashboardBluetoothMatcher.score(it.productName?.toString(), savedName)
+        }.firstOrNull()
     }
 
     private fun applyRouteLocked(device: AudioDeviceInfo?) {

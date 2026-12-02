@@ -3,7 +3,6 @@ package app.qitou.bridge
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
@@ -12,20 +11,17 @@ import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
+import android.os.SystemClock
 import kotlin.concurrent.thread
 
 /**
- * Watches the bike's A2DP audio link WITHOUT treating arbitrary bonded devices as audio.
+ * Keeps the rider-selected Bluetooth audio link alive — and nothing else.
  *
- * History: the old implementation picked any paired device whose name contained
- * CFMOTO/ZEEHO and then repeatedly called the hidden A2DP `connect()`. On an AE4 MAX2+
- * that selected CFMOTO-1950 (the keyless-start module), which has no A2DP profile, so
- * the request never succeeded and was retried forever — interfering with the real
- * audio link. This version:
- *
- *  - trusts AudioManager's TYPE_BLUETOOTH_A2DP outputs as "audio is connected";
- *  - only considers bonded devices whose BluetoothClass actually advertises audio;
- *  - never auto-connects to anything; the system/user owns the A2DP link.
+ * The old code guessed by name and picked CFMOTO-1950 (the keyless-start module) as
+ * the "bike audio" device, then retried A2DP connect forever. This version never
+ * guesses: the rider picks the audio device once in settings (stored by MAC), and the
+ * keeper only ever touches that address. Auto-connect is allowed again because the
+ * target is now guaranteed to be an audio device, with a small backoff to avoid storms.
  */
 class BluetoothA2dpKeeper(
     private val context: Context,
@@ -35,6 +31,8 @@ class BluetoothA2dpKeeper(
     private var worker: Thread? = null
     @Volatile private var proxy: BluetoothProfile? = null
     @Volatile private var profileRequested = false
+    private var connectionAttempts = 0
+    private var nextAttemptAt = 0L
     private var lastReported: String? = null
     private var loggedBonded = false
     private val adapter: BluetoothAdapter? =
@@ -76,6 +74,8 @@ class BluetoothA2dpKeeper(
                 try {
                     if (AudioVolumeStore.current.outputRoute != AudioOutputRoute.BIKE_BLUETOOTH) {
                         lastReported = null
+                        connectionAttempts = 0
+                        nextAttemptAt = 0L
                         MiniState.setBluetooth("手机音频模式，不主动连接车机蓝牙", Stage.OFF)
                         Thread.sleep(5_000)
                         continue
@@ -113,60 +113,105 @@ class BluetoothA2dpKeeper(
             report("蓝牙未开启", Stage.ERROR)
             return
         }
-        if (!profileRequested) {
-            profileRequested = true
-            val requested = runCatching {
-                a.getProfileProxy(context, listener, BluetoothProfile.A2DP)
-            }.getOrElse {
-                profileRequested = false
-                log("[BT] A2DP profile unavailable: ${it.javaClass.simpleName}")
-                false
-            }
-            if (!requested) {
-                profileRequested = false
-                log("[BT] A2DP profile request was rejected")
-            }
-        }
+        ensureProfileProxy(a)
+        logBondedOnce(a)
 
-        // 1) The authoritative signal: the system already has an A2DP output.
-        //    Observe only — never call connect() while audio is live.
-        val outputs = connectedA2dpOutputs()
-        if (outputs.isNotEmpty()) {
-            val savedName = MotoVehiclePrefs.load(context)?.displayName
-            val best = outputs.maxByOrNull {
-                DashboardBluetoothMatcher.score(it.productName?.toString(), savedName)
-            } ?: outputs.first()
-            val name = best.productName?.toString()?.ifBlank { null } ?: "音频蓝牙"
-            report("A2DP 已连接 · $name", Stage.OK)
+        val sink = AudioSinkPrefs.load(context)
+        if (sink == null) {
+            report("请先在设置中选择音频蓝牙", Stage.WAIT)
+            return
+        }
+        val device = runCatching {
+            a.bondedDevices.orEmpty().firstOrNull { it.address == sink.address }
+        }.getOrNull()
+        if (device == null) {
+            report("已选音频蓝牙未配对，请重新选择", Stage.ERROR)
             return
         }
 
-        // 2) No A2DP output. Only look at bonded devices that really advertise audio;
-        //    keyless/vehicle-control modules are excluded by class.
-        val candidate = findBondedAudioSink(a)
-        if (candidate == null) {
-            report("未找到音频蓝牙，请在系统设置中连接", Stage.WAIT)
+        // A2DP output from the audio policy is the authoritative "connected" signal.
+        if (isSinkConnected(sink)) {
+            connectionAttempts = 0
+            nextAttemptAt = 0L
+            report("A2DP 已连接 · ${sink.name}", Stage.OK)
             return
         }
+
         val service = proxy
         if (service == null) {
             report("A2DP 服务未就绪", Stage.WAIT)
             return
         }
-        val rawState = runCatching { service.getConnectionState(candidate) }.getOrNull()
+        val rawState = runCatching { service.getConnectionState(device) }.getOrNull()
         val state = A2dpReconnectPolicy.mapState(rawState)
-        val name = safeDeviceName(candidate) ?: "音频蓝牙"
         when (state) {
-            A2dpLinkState.CONNECTED -> report("A2DP 已连接 · $name", Stage.OK)
-            A2dpLinkState.CONNECTING -> report("A2DP 连接中 · $name", Stage.WAIT)
-            A2dpLinkState.DISCONNECTING -> report("A2DP 正在断开 · $name", Stage.WAIT)
+            A2dpLinkState.CONNECTED -> {
+                connectionAttempts = 0
+                nextAttemptAt = 0L
+                report("A2DP 已连接 · ${sink.name}", Stage.OK)
+            }
+            A2dpLinkState.CONNECTING -> report("A2DP 连接中 · ${sink.name}", Stage.WAIT)
+            A2dpLinkState.DISCONNECTING -> report("A2DP 正在断开 · ${sink.name}", Stage.WAIT)
             A2dpLinkState.UNKNOWN -> report("正在读取 A2DP 状态", Stage.WAIT)
             A2dpLinkState.DISCONNECTED -> {
-                // Observation only. Calling the hidden connect() here is exactly what
-                // used to disturb the bike's keyless/audio links.
-                report("音频蓝牙未连接，请在系统蓝牙中连接 · $name", Stage.WAIT)
+                val now = SystemClock.elapsedRealtime()
+                if (A2dpReconnectPolicy.shouldRequest(
+                        state = state,
+                        attempts = connectionAttempts,
+                        now = now,
+                        nextAttemptAt = nextAttemptAt,
+                    )
+                ) {
+                    connectionAttempts++
+                    val accepted = requestConnect(device, sink.name)
+                    nextAttemptAt = if (connectionAttempts >= A2dpReconnectPolicy.MAX_ATTEMPTS) {
+                        Long.MAX_VALUE
+                    } else {
+                        now + A2dpReconnectPolicy.delayAfterAttempt(connectionAttempts)
+                    }
+                    report(
+                        if (accepted) {
+                            "音频蓝牙未连接，已请求第 $connectionAttempts 次"
+                        } else {
+                            "音频蓝牙请求被拒绝，请在系统蓝牙中连接"
+                        },
+                        if (accepted) Stage.WAIT else Stage.ERROR,
+                    )
+                } else if (connectionAttempts >= A2dpReconnectPolicy.MAX_ATTEMPTS) {
+                    report("音频蓝牙未连接，请在系统蓝牙中手动连接 · ${sink.name}", Stage.WAIT)
+                } else {
+                    report("等待重试音频蓝牙 · ${sink.name}", Stage.WAIT)
+                }
             }
         }
+    }
+
+    private fun ensureProfileProxy(a: BluetoothAdapter) {
+        if (profileRequested) return
+        profileRequested = true
+        val requested = runCatching {
+            a.getProfileProxy(context, listener, BluetoothProfile.A2DP)
+        }.getOrElse {
+            profileRequested = false
+            log("[BT] A2DP profile unavailable: ${it.javaClass.simpleName}")
+            false
+        }
+        if (!requested) {
+            profileRequested = false
+            log("[BT] A2DP profile request was rejected")
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun isSinkConnected(sink: AudioSinkPrefs.Sink): Boolean {
+        val fromPolicy = connectedA2dpOutputs().any { info ->
+            info.address == sink.address ||
+                (info.address.isNullOrEmpty() && info.productName?.toString() == sink.name)
+        }
+        if (fromPolicy) return true
+        return runCatching {
+            proxy?.connectedDevices.orEmpty().any { it.address == sink.address }
+        }.getOrDefault(false)
     }
 
     private fun connectedA2dpOutputs(): List<AudioDeviceInfo> = runCatching {
@@ -176,40 +221,38 @@ class BluetoothA2dpKeeper(
     }.getOrDefault(emptyList())
 
     @SuppressLint("MissingPermission")
-    private fun findBondedAudioSink(adapter: BluetoothAdapter): BluetoothDevice? {
-        if (!hasBluetoothPermission()) return null
-        val savedName = MotoVehiclePrefs.load(context)?.displayName
-        return runCatching {
-            val bonded = adapter.bondedDevices.orEmpty()
-            if (!loggedBonded) {
-                loggedBonded = true
-                val detail = bonded.joinToString(", ") { device ->
-                    val cls = runCatching { device.bluetoothClass }.getOrNull()
-                    val major = cls?.majorDeviceClass?.let { "0x%02x".format(it) } ?: "?"
-                    "${safeDeviceName(device) ?: "?"}(major=$major)"
-                }
-                log("[BT] bonded devices: $detail")
+    private fun logBondedOnce(a: BluetoothAdapter) {
+        if (loggedBonded) return
+        loggedBonded = true
+        val detail = runCatching {
+            a.bondedDevices.orEmpty().joinToString(", ") { device ->
+                val cls = runCatching { device.bluetoothClass }.getOrNull()
+                val major = cls?.majorDeviceClass?.let { "0x%02x".format(it) } ?: "?"
+                "${safeDeviceName(device) ?: "?"}(major=$major, ${device.address})"
             }
-            bonded
-                .filter(::isAudioCapable)
-                .map { it to DashboardBluetoothMatcher.score(safeDeviceName(it), savedName) }
-                .sortedByDescending { it.second }
-                .firstOrNull()
-                ?.first
-        }.getOrNull()
+        }.getOrDefault("")
+        if (detail.isNotEmpty()) log("[BT] bonded devices: $detail")
     }
 
-    /**
-     * A2DP sink modules report AUDIO_VIDEO or the AUDIO service bit. The keyless-start
-     * module (e.g. CFMOTO-1950) does not, which is exactly the distinction the old
-     * name-only matcher missed.
-     */
-    @SuppressLint("MissingPermission")
-    private fun isAudioCapable(device: BluetoothDevice): Boolean {
-        val cls = runCatching { device.bluetoothClass }.getOrNull() ?: return false
-        if (cls.majorDeviceClass == BluetoothClass.Device.Major.AUDIO_VIDEO) return true
-        if (cls.hasService(BluetoothClass.Service.AUDIO)) return true
-        return false
+    private fun requestConnect(device: BluetoothDevice, name: String): Boolean {
+        if (!hasBluetoothPermission()) {
+            report("蓝牙权限已撤销", Stage.ERROR)
+            return false
+        }
+        val service = proxy ?: return false
+        return try {
+            val result = service.javaClass.getMethod("connect", BluetoothDevice::class.java)
+                .invoke(service, device)
+            val accepted = result !is Boolean || result as Boolean
+            log(
+                "[BT] A2DP request attempt=$connectionAttempts " +
+                    "accepted=$accepted device=$name",
+            )
+            accepted
+        } catch (error: Exception) {
+            log("[BT] A2DP connect unavailable: ${error.javaClass.simpleName}")
+            false
+        }
     }
 
     private fun report(text: String, stage: Stage) {

@@ -10,7 +10,7 @@ internal enum class A2dpLinkState {
 
 /** Prevents repeated hidden-API connect calls from disrupting a healthy A2DP link. */
 internal object A2dpReconnectPolicy {
-    const val MAX_ATTEMPTS = 3
+    const val MAX_ATTEMPTS = 6
 
     fun mapState(rawState: Int?): A2dpLinkState = when (rawState) {
         0 -> A2dpLinkState.DISCONNECTED
@@ -32,7 +32,8 @@ internal object A2dpReconnectPolicy {
 
     fun delayAfterAttempt(attempts: Int): Long = when (attempts) {
         1 -> 15_000L
-        2 -> 60_000L
-        else -> Long.MAX_VALUE
+        2 -> 30_000L
+        3 -> 60_000L
+        else -> 120_000L
     }
 }
